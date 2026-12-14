@@ -6,3 +6,9 @@ Write the article.
 -Clean up the results
 -List the methods used for the bulkRNAseq analysis
 -List the methods used for the scRNAseq analysis
+
+
+Solutions for the Join_Loop.py:
+
+Replaced all , with . in the decimals of rf_df.csv (maybe a better way to do it ?)
+Replaced some variables 
