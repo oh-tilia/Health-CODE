@@ -1,0 +1,8 @@
+Finish analysing the PCA from week 4 that looked weird.
+
+Write the article.
+-List the sources used
+-List the programs used
+-Clean up the results
+-List the methods used for the bulkRNAseq analysis
+-List the methods used for the scRNAseq analysis
