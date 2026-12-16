@@ -1,241 +1,245 @@
-  #==============================================================================#
-  #                        PIPELINE Cancerous vs Healthy                         #
-  #==============================================================================#
-  
-  
-  #---------------------------------LIBRARIES-------------------------------------
-  
-  library(tidymodels)
-  #loading tidymodels loads the following libraries:
-  # --> library(ggplot2)
-  # --> library(rsample) for initial_split()  
-  # --> library(parsnip) for rand_forest(), set_engine(), extract_fit_parsnip()
-  # --> library(recipes) for recipe(), step_zv()
-  # --> library(workflows) for workflow(), add_model(), add_recipe()
-  library(dplyr)
-  library(rsample) #for initial_split() --> Random Forest, C5.0
-  library(ranger)
-  library(matrixStats) #for rowVars()
-  library(vip) #for vip() in Random Forest Model
-  
-  #---------------------------------PARAMETERS------------------------------------
-  
-  n_top_rows <- 2000   #numbers of transcripts to be used
-  
-  #import data 
-  df_BRCA <- read.csv("Cancer_data.csv")
-  df_HD <-read.csv("Healthy_data_good.csv")
-  
-  #-------------------------------CLEANING---------------------------------------
-  #convert column from chr to numeric in order to use them
-  df_BRCA[,2:53] <- lapply(df_BRCA[,2:53], function(x) as.numeric(as.character(x)))
-  df_HD[,2:7] <- lapply(df_HD[,2:7], function(x) as.numeric(as.character(x)))
-  
-  #--------------------------TREATMENT AND COMBINATION-----------------------------
-  #combine the two dataset used to get a bigger one with 3 healthy samples and 50+ cancerous samples                      
-  df_combined <- inner_join(df_BRCA,df_HD)
-  df_combined$genes <- NULL
-  
-  #remove variables that aren't going to be reused
-  rm(df_BRCA,df_BRCA_reduced,df_HD)
-  
-  #-----------------------------------LABELS--------------------------------------                   
-  
-  # 58 samples (use the names of the column as sample names)
-  sample_names <- colnames(df_combined)[-1] 
-  
-  #create a metadata dataframe to easily access the cell line and state of each sample
-  metadata <- data.frame(
-    sample = sample_names,
-    cell_line = substr(sample_names,0,3),
-    stringsAsFactors = FALSE
-  )
-  
-  #add state (cancerous or healthy) of cells to the metadata
-  metadata$state <- ifelse(grepl("CID", metadata$cell_line), "Cancerous", "Healthy")
-  #remove variables that aren't going to be reused
-  rm(sample_names)
-  
-  #-------------------------------NORMALIZATION-----------------------------------
-  
-  #select only necessary variables (omit name variables)
-  expr_mat <- as.matrix(df_combined[-1])
-  
-  #use the name of  the transcript as indexes                         
-  rownames(expr_mat) <- df_combined$X
-  
-  #keep transcripts that are present in AT LEAST 3 samples
-  keep <- rowSums(expr_mat > 1) >= 3
-  expr_mat <- expr_mat[keep, ]
-  cat("Transcrits retenus après filtre:", nrow(expr_mat), "\n")
-  
-  #normalization w/ log2(CPM + 1)
-  #Log2 is used when normalizing the expression of genes because it aids in calculating fold change, 
-  #which measures the up-regulated vs down-regulated genes between samples. Log2 measured data is also 
-  #closer to the biologically-detectable changes.
-  
-  lib_sizes <- colSums(expr_mat)
-  cpm_mat   <- sweep(expr_mat, 2, lib_sizes, "/") * 1e6
-  
-  log_cpm   <- log2(cpm_mat + 1)
-  log_cpm[is.nan(log_cpm)] <- min(log_cpm, na.rm = TRUE)
-  
-  
-  #automatically adjust n_top_row parameter 
-  #if number of transcripts post filtration is lower than 20000, use the number of transcripts instead as a variable
-  if (n_top_rows > nrow(log_cpm)) {
-    warning("n_top_rows > nombre de transcrits filtrés. Utilisation de ", nrow(log_cpm), " transcrits à la place.")
-    n_top_rows <- nrow(log_cpm)
-  }
-  
-  #selection of the transcripts that explain the most the variance out of n_top_rows
-  vars      <- rowVars(log_cpm)
-  top_idx   <- order(vars, decreasing = TRUE)[1:n_top_rows]
-  log_top   <- log_cpm[top_idx, ]   #FINAL DF TO BE USED
-  
-  #remove variables that aren't going to be reused
-  rm(expr_mat, keep, lib_sizes, cpm_mat, vars, log_cpm, top_idx)
-  
-  #--------------------------------FULL DATA PCA----------------------------------
-  #load librairies for PCA
-  library(FactoMineR)
-  library(factoextra)
-  
-  #run PCA prompt
-  pca_result <- prcomp(t(log_top), center = TRUE, scale. = TRUE)
-  #pca_result <- prcomp(log_top, center = TRUE, scale. = TRUE)
-  
-  
-  #PCA results on the 8 first dimensions
-  pca_data  <- as.data.frame(pca_result$x[, 1:8])
-  pca_data  <- cbind(pca_data, metadata) 
-  pca_var_explained <- round(100 * pca_result$sdev^2 / sum(pca_result$sdev^2), 1)
-  
-  #prompt for accessing eigenvalues
-  # --> eigenvalue = percentage of explained variance by a dimension
-  pca_eig_val <- get_eigenvalue(pca_result)
-  
-  #bar plot of the eigenvalues 
-  fviz_eig(pca_result, addlabels = TRUE, ylim = c(0, 70))
-  #at dimension 6, we have 88.4% of the variance explained == keep 6 dimensions for machine learning 
-  
-  #the following commented lines of code can be useful to visualize the data, but it is not mandatory 
-  #fviz_contrib(...) doesnt work but since it is not necessary for the rest of the code to work it was not fixed
-  
-  #prompt for accessing results
-  pca_var <- get_pca_var(pca_result)
-  
-  #most contributing descriptors in PC1 (first dim)
-  fviz_contrib(pca_result, choice = 'var', axes = 1, top = 100)
-  
-  
-  #extract loadings from PC1 and PC2 and put them in dataframe
-  pca_loadings <- data.frame(
-    Variable = rownames(pca_result$rotation),
-    PC1 = pca_result$rotation[,1],
-    PC2 = pca_result$rotation[,2]
-  )
-  
-  #sort drivers from PC1 and PC2
-  pc1_loadings_sorted <- pca_loadings[order(abs(pca_loadings$PC1), decreasing = TRUE), ]
-  pc2_loadings_sorted <- pca_loadings[order(abs(pca_loadings$PC2), decreasing = TRUE), ]
-  
-  
-  #remove variables that are not useful for other methods
-  rm(pca_var_explained, pca_eig_val, pca_var, pca_loadings, pc1_loadings_sorted, pc2_loadings_sorted)
-  
-  
-  #-----------------------------PCA LOADINGS EXTRACT------------------------------
-  #extract loadings 
-  loadings <- pca_result$rotation  # genes × PCs
-  
-  #choose Principal Components to consider, we take the first 6 --> see eigenvalues
-  pcs_to_use <- 1:10
-  
-  #compute importance score per gene
-  gene_scores <- rowSums(abs(loadings[, pcs_to_use]))
-  
-  # select top genes
-  top_gene_n <- min(500, length(gene_scores))
-  top_genes <- names(sort(gene_scores, decreasing = TRUE))[1:top_gene_n]
-  
-  #create a dataframe with only the top genes from log_top
-  #transpose df to have our genes as cols
-  rf_df <- as.data.frame(t(log_top[top_genes, ]))
-  
-  #remove unneeded variables
-  rm(loadings, pcs_to_use, gene_scores, top_gene_n)
-  
-  gene_list <- data.frame()
-  for(x in 1:2){
-    #------------------ML: CLASSIFICATION USING RANDOM FOREST-----------------------
-    #set seed for reproducible results
-    #set.seed(222)
-    
-    #add state target col from metadata
-    
-    rf_df$state <- metadata$state <- ifelse((pca_data$PC1 < 0), "Positive", "Negative")
-    rf_df$state <- factor(metadata$state)
-    
-    
-    #-----------------Knockdown recognition model
-    
-    #split our df to train the model (75% train / 25% test)
-    split  <- initial_split(rf_df, prop = 0.75, strata = state)
-    train  <- training(split)
-    test   <- testing(split)
-    
-    #running Random Forest using ranger engine and permutation importance
-    # --> permutation importance  in the ranger model for random forests measures how much the model's prediction error
-    #     increases when the values of a feature are shuffled
-    #     == helps id which features are most important for the model's predictions
-    
-    rf_spec <- rand_forest(mode = "classification", trees = 700, mtry = floor(sqrt(ncol(train)-1))) %>%
-      set_engine("ranger", importance = "permutation")
-    
-    rf_recipe <- recipe(state ~ ., data = train) %>%
-      step_zv(all_predictors())
-    
-    #fitting the model --> reduces the risk of overfitting, averaging the predictions of multiple trees
-    rf_workflow <- workflow() %>%
-      add_model(rf_spec) %>%
-      add_recipe(rf_recipe)
-    
-    rf_fit <- fit(rf_workflow, data = train)
-    
-    #prints the underlying ranger object with all call details
-    rf_fit %>% extract_fit_parsnip() %>% .$fit
-    
-    #---Plotting Random Forest results---
-    
-    #predictions
-    preds <- predict(rf_fit, test) %>%
-      bind_cols(test)
-    
-    #confusion matrix --> plotted as a heatmap
-    conf_mat(preds, truth = state, estimate = .pred_class) %>% autoplot(type = "heatmap")
-    
-    #model performance
-    metrics(preds, truth = state, estimate = .pred_class)
-    
-    #variable importance from the fitted ranger model
-    rf_model <- extract_fit_parsnip(rf_fit)$fit
-    #rf_importance <- vip(rf_model, num_features = 20)
-    
-    #plot of the variable importance
-    #rf_importance
-    
-    a <-vi(rf_model, num_features = 20)
-    
-    gene_list <- cbind.data.frame(gene_list, head(a,20)[c("Variable")])
+#==============================================================================#
+#                        PIPELINE Cancerous vs Healthy                         #
+#==============================================================================#
 
-    
-    
-    
-    #remove variables that aren't going to be reused
-    rm(split, train, test, rf_spec, rf_recipe, rf_workflow, rf_fit, preds, rf_model, rf_importance)
-    
-    
-  }
+
+#---------------------------------LIBRARIES-------------------------------------
+
+library(tidymodels)
+#loading tidymodels loads the following libraries:
+# --> library(ggplot2)
+# --> library(rsample) for initial_split()  
+# --> library(parsnip) for rand_forest(), set_engine(), extract_fit_parsnip()
+# --> library(recipes) for recipe(), step_zv()
+# --> library(workflows) for workflow(), add_model(), add_recipe()
+library(dplyr)
+library(rsample) #for initial_split() --> Random Forest, C5.0
+library(ranger)
+library(matrixStats) #for rowVars()
+library(vip) #for vip() in Random Forest Model
+
+#---------------------------------PARAMETERS------------------------------------
+
+n_top_rows <- 2000   #numbers of transcripts to be used
+
+#import data 
+df_BRCA <- read.csv("Cancer_data.csv")
+df_HD <-read.csv("Healthy_data_good.csv")
+
+#-------------------------------CLEANING---------------------------------------
+#convert column from chr to numeric in order to use them
+df_BRCA[,2:53] <- lapply(df_BRCA[,2:53], function(x) as.numeric(as.character(x)))
+df_HD[,2:7] <- lapply(df_HD[,2:7], function(x) as.numeric(as.character(x)))
+
+#--------------------------TREATMENT AND COMBINATION-----------------------------
+#combine the two dataset used to get a bigger one with 3 healthy samples and 50+ cancerous samples                      
+df_combined <- inner_join(df_BRCA,df_HD)
+df_combined$genes <- NULL
+
+#remove variables that aren't going to be reused
+rm(df_BRCA,df_BRCA_reduced,df_HD)
+
+#-----------------------------------LABELS--------------------------------------                   
+
+# 58 samples (use the names of the column as sample names)
+sample_names <- colnames(df_combined)[-1] 
+
+#create a metadata dataframe to easily access the cell line and state of each sample
+metadata <- data.frame(
+  sample = sample_names,
+  cell_line = substr(sample_names,0,3),
+  stringsAsFactors = FALSE
+)
+
+#add state (cancerous or healthy) of cells to the metadata
+metadata$state <- ifelse(grepl("CID", metadata$cell_line), "Cancerous", "Healthy")
+#remove variables that aren't going to be reused
+rm(sample_names)
+
+#-------------------------------NORMALIZATION-----------------------------------
+
+#select only necessary variables (omit name variables)
+expr_mat <- as.matrix(df_combined[-1])
+
+#use the name of  the transcript as indexes                         
+rownames(expr_mat) <- df_combined$X
+
+#keep transcripts that are present in AT LEAST 3 samples
+keep <- rowSums(expr_mat > 1) >= 3
+expr_mat <- expr_mat[keep, ]
+cat("Transcrits retenus après filtre:", nrow(expr_mat), "\n")
+
+#normalization w/ log2(CPM + 1)
+#Log2 is used when normalizing the expression of genes because it aids in calculating fold change, 
+#which measures the up-regulated vs down-regulated genes between samples. Log2 measured data is also 
+#closer to the biologically-detectable changes.
+
+lib_sizes <- colSums(expr_mat)
+cpm_mat   <- sweep(expr_mat, 2, lib_sizes, "/") * 1e6
+
+log_cpm   <- log2(cpm_mat + 1)
+log_cpm[is.nan(log_cpm)] <- min(log_cpm, na.rm = TRUE)
+
+
+#automatically adjust n_top_row parameter 
+#if number of transcripts post filtration is lower than 20000, use the number of transcripts instead as a variable
+if (n_top_rows > nrow(log_cpm)) {
+  warning("n_top_rows > nombre de transcrits filtrés. Utilisation de ", nrow(log_cpm), " transcrits à la place.")
+  n_top_rows <- nrow(log_cpm)
+}
+
+#selection of the transcripts that explain the most the variance out of n_top_rows
+vars      <- rowVars(log_cpm)
+top_idx   <- order(vars, decreasing = TRUE)[1:n_top_rows]
+log_top   <- log_cpm[top_idx, ]   #FINAL DF TO BE USED
+
+#remove variables that aren't going to be reused
+rm(expr_mat, keep, lib_sizes, cpm_mat, vars, log_cpm, top_idx)
+
+#--------------------------------FULL DATA PCA----------------------------------
+#load librairies for PCA
+library(FactoMineR)
+library(factoextra)
+
+#run PCA prompt
+pca_result <- prcomp(t(log_top), center = TRUE, scale. = TRUE)
+#pca_result <- prcomp(log_top, center = TRUE, scale. = TRUE)
+
+
+#PCA results on the 8 first dimensions
+pca_data  <- as.data.frame(pca_result$x[, 1:8])
+pca_data  <- cbind(pca_data, metadata) 
+pca_var_explained <- round(100 * pca_result$sdev^2 / sum(pca_result$sdev^2), 1)
+
+#prompt for accessing eigenvalues
+# --> eigenvalue = percentage of explained variance by a dimension
+pca_eig_val <- get_eigenvalue(pca_result)
+
+#bar plot of the eigenvalues 
+fviz_eig(pca_result, addlabels = TRUE, ylim = c(0, 70))
+#at dimension 6, we have 88.4% of the variance explained == keep 6 dimensions for machine learning 
+
+#the following commented lines of code can be useful to visualize the data, but it is not mandatory 
+#fviz_contrib(...) doesnt work but since it is not necessary for the rest of the code to work it was not fixed
+
+#prompt for accessing results
+pca_var <- get_pca_var(pca_result)
+
+#most contributing descriptors in PC1 (first dim)
+fviz_contrib(pca_result, choice = 'var', axes = 1, top = 100)
+
+
+#extract loadings from PC1 and PC2 and put them in dataframe
+pca_loadings <- data.frame(
+  Variable = rownames(pca_result$rotation),
+  PC1 = pca_result$rotation[,1],
+  PC2 = pca_result$rotation[,2]
+)
+
+#sort drivers from PC1 and PC2
+pc1_loadings_sorted <- pca_loadings[order(abs(pca_loadings$PC1), decreasing = TRUE), ]
+pc2_loadings_sorted <- pca_loadings[order(abs(pca_loadings$PC2), decreasing = TRUE), ]
+
+
+#remove variables that are not useful for other methods
+rm(pca_var_explained, pca_eig_val, pca_var, pca_loadings, pc1_loadings_sorted, pc2_loadings_sorted)
+
+
+#-----------------------------PCA LOADINGS EXTRACT------------------------------
+#extract loadings 
+loadings <- pca_result$rotation  # genes × PCs
+
+#choose Principal Components to consider, we take the first 6 --> see eigenvalues
+pcs_to_use <- 1:10
+
+#compute importance score per gene
+gene_scores <- rowSums(abs(loadings[, pcs_to_use]))
+
+# select top genes
+top_gene_n <- min(500, length(gene_scores))
+top_genes <- names(sort(gene_scores, decreasing = TRUE))[1:top_gene_n]
+
+#create a dataframe with only the top genes from log_top
+#transpose df to have our genes as cols
+rf_df <- as.data.frame(t(log_top[top_genes, ]))
+
+#remove unneeded variables
+rm(loadings, pcs_to_use, gene_scores, top_gene_n)
+
+gene_list <- data.frame(1:20)
+for(x in 1:1000){
+  #------------------ML: CLASSIFICATION USING RANDOM FOREST-----------------------
+  #set seed for reproducible results
+  #set.seed(222)
   
- 
+  #add state target col from metadata
+  
+  rf_df$state <- metadata$state <- ifelse((pca_data$PC1 < 0), "Positive", "Negative")
+  rf_df$state <- factor(metadata$state)
+  
+  
+  #-----------------Knockdown recognition model
+  
+  #split our df to train the model (75% train / 25% test)
+  split  <- initial_split(rf_df, prop = 0.75, strata = state)
+  train  <- training(split)
+  test   <- testing(split)
+  
+  #running Random Forest using ranger engine and permutation importance
+  # --> permutation importance  in the ranger model for random forests measures how much the model's prediction error
+  #     increases when the values of a feature are shuffled
+  #     == helps id which features are most important for the model's predictions
+  
+  rf_spec <- rand_forest(mode = "classification", trees = 700, mtry = floor(sqrt(ncol(train)-1))) %>%
+    set_engine("ranger", importance = "permutation")
+  
+  rf_recipe <- recipe(state ~ ., data = train) %>%
+    step_zv(all_predictors())
+  
+  #fitting the model --> reduces the risk of overfitting, averaging the predictions of multiple trees
+  rf_workflow <- workflow() %>%
+    add_model(rf_spec) %>%
+    add_recipe(rf_recipe)
+  
+  rf_fit <- fit(rf_workflow, data = train)
+  
+  #prints the underlying ranger object with all call details
+  rf_fit %>% extract_fit_parsnip() %>% .$fit
+  
+  #---Plotting Random Forest results---
+  
+  #predictions
+  preds <- predict(rf_fit, test) %>%
+    bind_cols(test)
+  
+  #confusion matrix --> plotted as a heatmap
+  conf_mat(preds, truth = state, estimate = .pred_class) %>% autoplot(type = "heatmap")
+  
+  #model performance
+  metrics(preds, truth = state, estimate = .pred_class)
+  
+  #variable importance from the fitted ranger model
+  rf_model <- extract_fit_parsnip(rf_fit)$fit
+  #rf_importance <- vip(rf_model, num_features = 20)
+  
+  #plot of the variable importance
+  #rf_importance
+  
+  a <-vi(rf_model, num_features = 20)
+  
+  gene_list <- cbind.data.frame(gene_list, head(a,10)[c("Variable")])
+
+  
+  
+  
+  #remove variables that aren't going to be reused
+  rm(split, train, test, rf_spec, rf_recipe, rf_workflow, rf_fit, preds, rf_model)
+  
+  
+}
+
+gene_list$X1.20 <- NULL
+
+write.csv2(gene_list,'Gene_List_1000_Loop.csv',col.names = FALSE)
+
+
